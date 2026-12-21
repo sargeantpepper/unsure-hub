@@ -268,6 +268,9 @@ static void push_battery(void)
     add_opt_str(a, "flap_clock", s_flap.st.battery.clock);
     add_opt_str(a, "updated", s_flap.st.battery.time);
     publish_json("battery/attrs", a, true);
+    char level[8];
+    snprintf(level, sizeof level, "%d", pct);
+    publish_sub("battery_level/state", level, true);
 }
 
 static void push_curfew(void)
@@ -505,6 +508,16 @@ static void publish_discovery(void)
     cJSON_AddStringToObject(batt, "state_class", "measurement");
     cJSON_AddStringToObject(batt, "unit_of_measurement", "V");
     publish_sensor("sureflap_battery", "battery", batt);
+
+    // the same reading as a percentage, by the curve of the battery type set on the config page:
+    // its own entity, so Home Assistant shows it as the battery of the device and can graph it
+    cJSON *level = entity("Battery level", "sureflap_catflap_battery_level", "sensor.catflap_battery_level",
+                          "mdi:battery");
+    cJSON_AddStringToObject(level, "device_class", "battery");
+    cJSON_AddStringToObject(level, "state_class", "measurement");
+    cJSON_AddStringToObject(level, "unit_of_measurement", "%");
+    add_topic(level, "state_topic", "battery_level/state");
+    publish_entity("sensor", "sureflap_battery_level", level);
 
     // the four windows of the curfew of the hub, "HH:MM-HH:MM" or nothing for those but the first
     for (int n = 1; n <= FLAP_CURFEW_EXTRA + 1; n++) {
