@@ -2589,8 +2589,9 @@ static bool hear_battery(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, i
 
 enum { KS_WAIT, KS_SEARCH, KS_REQUEST, KS_LIST, KS_CLOCK, KS_DONE };
 
-#define KS_TRIES        256
-#define KS_SPACING      2       // check-ins left free after each command, for the flap to talk
+#define KS_TRIES        1024    // the 256 checksums, four rounds: each request is sent once, some get lost
+#define KS_SPACING      2       // check-ins between commands, for the flap to talk
+#define KS_ANSWER       24      // check-ins left to the flap to answer a request it took
 #define KS_NEED_SEARCH  (1u << 4 | 0x7u << 6 | 1u << 10 | 0x7u << 15)
 #define KS_COMMAND      (1u << 4 | 0x7ffffu << 6)
 
@@ -2940,6 +2941,10 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         break;
     }
     case KS_SEARCH: {
+        if (f->ks.taken) {      // acknowledged, but no answer came: the same one again
+            f->ks.taken = false;
+            if (++f->ks.retaken <= 3) f->ks.tries--;
+        }
         if (f->ks.tries >= KS_TRIES) {
             f->ks.state = KS_DONE;
             flog(f, "KEYSEARCH no answer to %u memory requests: stopped", KS_TRIES);
@@ -2951,14 +2956,18 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         uint8_t x = (uint8_t)f->ks.tries;
         rec_build_list_request(&key, (uint16_t)(0x0200 + x), t.utc, frame);
         frame[sizeof frame - 1] ^= x;
-        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) return;
+        // sent at one check-in, the next left free: a flap given a command at every check-in
+        // cannot send its reports, nor the answer
+        if (!(f->ops.send_probe ? f->ops.send_probe(f->ops.ctx, frame, sizeof frame)
+              : f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true))) return;
         f->ks.k10_sent = f->ks.k[10];
-        f->ks.wait = KS_SPACING;
-        if (x % 32 == 0) flog(f, "KEYSEARCH memory request %u/%u queued", x + 1u, KS_TRIES);
+        f->ks.wait = KS_SPACING - 1;
+        if (x % 32 == 0) flog(f, "KEYSEARCH memory request %u/%u queued", f->ks.tries + 1u, KS_TRIES);
         f->ks.tries++;
         return;
     }
     case KS_REQUEST: {
+        f->ks.taken = false;
         if (f->ks.tries >= 3) {
             f->ks.state = KS_DONE;
             flog(f, "KEYSEARCH no answer to the memory request: stopped");
@@ -2982,6 +2991,11 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         // the memory read is over once the flap sends no more records
         if (++f->ks.idle < 4) return;
         if ((f->ks.known & KS_COMMAND) != KS_COMMAND) {
+            if (f->ks.tries < 3) {
+                flog(f, "KEYSEARCH memory read stopped early: asking again");
+                f->ks.state = KS_REQUEST;
+                return;
+            }
             f->ks.state = KS_DONE;
             flog(f, "KEYSEARCH memory read over, key incomplete: stopped");
             return;
@@ -2999,7 +3013,7 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         // the clock set with the key: its minute tells the error of key byte 11 (minute bits 2..5,
         // hour bits 0..3) and of byte 12's bit 0 (hour bit 4); the date stays as the errors left it
         if (!f->ks.clock_utc) {
-            if (f->ks.clock_tries >= 3) {
+            if (f->ks.clock_tries >= 5) {
                 f->ks.state = KS_DONE;
                 flog(f, "KEYSEARCH the clock of the flap could not be set right: done without it");
                 return;
@@ -3028,13 +3042,26 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
             flog(f, "KEYSEARCH the clock of the flap is right: done");
             return;
         }
-        // an error of byte 11 moves the minute by a multiple of 4 (its bit 0 is the minute's bit 2)
-        if (d % 4 == 3) d++;            // and the 5 s of the command's wait
-        if (d % 4) return;
-        uint8_t was[4], now[4];
-        rec_pack_time(at, was);
-        rec_pack_time(at + (int64_t)d * 60, now);
-        uint8_t e11 = was[1] ^ now[1], e12 = (uint8_t)((was[2] ^ now[2]) & 1);
+        // which error of bytes 11, 12 makes the time sent (or a minute more, by now) read as shown?
+        // One giving a minute of 60..63 reads as the hour after: the first error with a minute
+        // below 60 is taken, and at the next attempt the first one above
+        uint8_t sent[4], e11 = 0, e12 = 0;
+        bool found = false;
+        rec_pack_time(at, sent);
+        for (unsigned way = 0; way < 2 && !found; way++) {
+            bool over = (way + f->ks.clock_tries) % 2 == 0;
+            for (unsigned e = 1; e < 512 && !found; e++) {
+                uint32_t v = ((uint32_t)sent[0] | (uint32_t)sent[1] << 8 | (uint32_t)(sent[2] & 1) << 16) ^ e << 8;
+                int32_t minute = (v >> 6) & 63, was = (int32_t)(v >> 12) * 60 + minute;
+                if ((minute >= 60) != over) continue;
+                int32_t gone = ((shown - was) % 1440 + 1440) % 1440;
+                if (gone > 1) continue;
+                e11 = (uint8_t)e;
+                e12 = (uint8_t)(e >> 8);
+                found = true;
+            }
+        }
+        if (!found) return;
         rec_key_t *key = &f->st.records.key;
         key->k[11] ^= e11;
         key->k[12] ^= e12;
@@ -3050,6 +3077,14 @@ static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
     default:
         return;
     }
+}
+
+void flap_background_acked(flap_t *f)
+{
+    if (f->ks.state != KS_SEARCH && f->ks.state != KS_REQUEST) return;
+    f->ks.taken = true;
+    f->ks.wait = KS_ANSWER;
+    flog(f, "KEYSEARCH the flap took the last memory request: waiting for its answer");
 }
 
 // ---- the answers ----
@@ -3068,10 +3103,12 @@ static void ks_answer(flap_t *f, const uint8_t *b, size_t n)
             // the acknowledgement of a request 02xx sent with key byte 9 taken as 0: its number
             // came back as xx at 9 and 02 ^ k9 at 10. With byte 10 of the key (assumed from a
             // number below 256) it is one of the latest requests; else the latest is taken
+            if (!f->ks.tries) return;
             uint8_t k10 = f->ks.k10_sent;
             uint8_t k9 = b[10] ^ 0x02 ^ k10;
             uint8_t x = b[9] ^ k9;
-            if (!((uint16_t)x < f->ks.tries && f->ks.tries - x <= 3)) {
+            uint8_t ago = (uint8_t)(f->ks.tries - 1 - x);
+            if (ago > 2 || ago >= f->ks.tries) {
                 x = (uint8_t)(f->ks.tries - 1);
                 k9 = b[9] ^ x;
                 k10 = b[10] ^ 0x02 ^ k9;
@@ -3091,9 +3128,15 @@ static void ks_answer(flap_t *f, const uint8_t *b, size_t n)
             flog(f, "KEYSEARCH the memory request was answered");
         }
         // a memory record second, after the acknowledgement: its number at 21, 22
+        // (any number does where the key is not known there: the flap does not check it)
         size_t o = LONG_HEADER + len + 1u;
-        if (n >= o + 6 && ks_has(f, (unsigned)o + 3) && ks_has(f, (unsigned)o + 4)) {
-            f->ks.ack_number = (uint16_t)((b[o + 3] ^ k[o + 3]) | (b[o + 4] ^ k[o + 4]) << 8);
+        f->ks.taken = false;
+        if (n >= o + 0x12 + 1 && (!ks_has(f, (unsigned)o) || (b[o] ^ k[o]) == 0x12)) {
+            f->ks.places = 0;
+            f->ks.ack_number = 1;
+            if (ks_has(f, (unsigned)o + 3) && ks_has(f, (unsigned)o + 4)) {
+                f->ks.ack_number = (uint16_t)((b[o + 3] ^ k[o + 3]) | (b[o + 4] ^ k[o + 4]) << 8);
+            }
             f->ks.ack_due = true;
             f->ks.state = KS_LIST;
             f->ks.idle = 0;
@@ -3111,6 +3154,7 @@ static void ks_answer(flap_t *f, const uint8_t *b, size_t n)
         // an empty place, or the flap itself: 00 x6 07
         if (!ks_has(f, 19)) ks_set(f, 19, b[19]);
         if (!ks_has(f, 20)) ks_set(f, 20, b[20]);
+        if (!ks_has(f, 21)) ks_set(f, 21, b[21] ^ 0x07);
     }
     if (!ks_has(f, 24)) ks_set(f, 24, b[24]);       // the end of a place, 0
     // the places come in turn, the flap's own (0) second in the answer: this one is 1, 2, ...

@@ -24,6 +24,7 @@ void bridge_on_hub_frame(const uint8_t *p, int n);
 // A check-in of the flap (0x08 ...), for the battery it carries.
 void bridge_on_checkin(const uint8_t *p, int n);
 void bridge_on_tx(bool acked);
+void bridge_on_background_ack(void);     // the flap took a background command
 // Calibration of the passages of long reports, see flap_label_passage.
 void bridge_label_passage(uint32_t passage, flap_dir_t dir);
 void bridge_reset_calibration(void);

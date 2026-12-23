@@ -27,7 +27,7 @@
 
 static const char *TAG = "bridge";
 
-typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
+typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_BACKGROUND_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
                MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
                MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_EXTRA, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
@@ -628,6 +628,11 @@ static bool op_send_record(void *ctx, const uint8_t *frame, size_t n, bool backg
     return hub_queue_record(frame, n, background);
 }
 
+static bool op_send_probe(void *ctx, const uint8_t *frame, size_t n)
+{
+    return hub_queue_probe(frame, n);
+}
+
 static void op_log(void *ctx, const char *msg)
 {
     ESP_LOGI(TAG, "%s", msg);
@@ -728,6 +733,11 @@ void bridge_on_checkin(const uint8_t *p, int n)
 void bridge_on_tx(bool acked)
 {
     post(acked ? MSG_TX_ACK : MSG_TX, NULL, 0);
+}
+
+void bridge_on_background_ack(void)
+{
+    post(MSG_BACKGROUND_ACK, NULL, 0);
 }
 
 // MSG_PASSAGE_DIR: the passage id followed by the direction.
@@ -1029,6 +1039,9 @@ static void bridge_task(void *arg)
             case MSG_TX_ACK:
                 flap_command_progress(&s_flap, m.type == MSG_TX_ACK);
                 break;
+            case MSG_BACKGROUND_ACK:
+                flap_background_acked(&s_flap);
+                break;
             case MSG_REPUBLISH:
                 publish_discovery();
                 push_all();
@@ -1184,6 +1197,7 @@ void bridge_start(void)
         .write_register = op_write_register,
         .revoke_key = op_revoke_key,
         .send_record = op_send_record,
+        .send_probe = op_send_probe,
         .log = op_log,
     };
     static flap_state_t saved;

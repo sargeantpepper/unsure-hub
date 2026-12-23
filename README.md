@@ -144,7 +144,7 @@ Some flaps take their settings as [records](docs/PROTOCOL.md#records) which the 
 **Without another hub.** The hub works the key out by itself from the flap's own reports, in every new session (after a battery change, say), and logs its progress as `KEYSEARCH …` lines:
 
 1. It listens: a status report and one passage (a pet, or the flap opening without a chip) give most of the key, and the check-ins give the flap's clock, whether it is the real time or restarted from 00:00.
-2. Then it sends memory requests, one every three check-ins (about an hour at most), trying the 256 values of their checksum: the flap answers the right one, which gives the rest of the key but the memory record bytes.
+2. Then it sends memory requests, one every other check-in (about 45 minutes at most, again if one gets lost), trying the 256 values of their checksum: the flap answers the right one, which gives the rest of the key but the memory record bytes.
 3. It reads the flap's memory, acknowledging each record, which gives the last bytes. The log reads `Command key learnt for session …`.
 4. It sets the flap's clock, and checks it in the next check-ins (the time of day comes out right; the date the flap keeps may not).
 

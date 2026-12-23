@@ -22,6 +22,8 @@ void hub_clear_key(void);
 // command is still waiting, or in listening mode. A background command gives way to the
 // next one, and its progress is not reported to the bridge.
 bool hub_queue_record(const uint8_t *frame, size_t n, bool background);
+// The same for a background frame sent once only: the check-in after it stays free for the flap.
+bool hub_queue_probe(const uint8_t *frame, size_t n);
 // Text log line, kept for the status page.
 void hub_log_str(const char *ev, const char *t);
 

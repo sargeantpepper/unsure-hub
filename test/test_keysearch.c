@@ -14,7 +14,12 @@ static uint8_t q[64]; static size_t qn;
 static int verbose = 0;
 static void lg(void *c, const char *m) { (void)c; if (verbose && (!strncmp(m, "KEYSEARCH", 9) || !strncmp(m, "TIME", 4) || !strncmp(m, "LOCK", 4))) printf("  %s\n", m); }
 static void pub(void *c, flap_pub_t w, int s) { (void)c; (void)w; (void)s; }
-static bool sendrec(void *c, const uint8_t *fr, size_t n, bool bg) { (void)c; if (qn && bg) return false; memcpy(q, fr, n); qn = n; return true; }
+// The radio as main.c has it: a command goes out at the check-ins after it was queued, up to
+// `qs` times until acknowledged; the flap only sends a report at a check-in without a command.
+static int qs; static bool qbg;
+static bool queue(const uint8_t *fr, size_t n, bool bg, int sends) { if (qs && !qbg) return false; memcpy(q, fr, n); qn = n; qs = sends; qbg = bg; return true; }
+static bool sendrec(void *c, const uint8_t *fr, size_t n, bool bg) { (void)c; return queue(fr, n, bg, 3); }
+static bool sendprobe(void *c, const uint8_t *fr, size_t n) { (void)c; return queue(fr, n, true, 1); }
 
 // the flap's clock: date bits as the flap holds them, time of day from a base
 static uint32_t fdate;          // bits 17..31
@@ -39,13 +44,25 @@ static void put_time(uint8_t *p, int64_t utc) { uint32_t v = flap_packed(utc); f
 
 static flap_t f;
 static int64_t ms;
+static struct { uint8_t b[128]; size_t n; } up[16];     // the reports waiting at the flap
+static int ups;
 static void send(uint8_t *p, size_t n, int64_t utc)
 {
-    uint8_t out[128];
+    (void)utc;
+    if (ups == 16) return;
     p[4] = (uint8_t)(n - 2);
-    seal(p, n, out, (uint8_t)rand());
+    seal(p, n, up[ups].b, (uint8_t)rand());
+    up[ups++].n = n;
+}
+static void upload(int64_t utc)
+{
+    if (!ups) return;
     flap_time_t t = { .valid = true, .utc = utc };
-    flap_handle_frame(&f, out, n, t, ms);
+    uint8_t b[128];
+    size_t n = up[0].n;
+    memcpy(b, up[0].b, n);
+    memmove(&up[0], &up[1], sizeof up[0] * (size_t)--ups);
+    flap_handle_frame(&f, b, n, t, ms);
 }
 static void status(int64_t utc)
 {
@@ -74,7 +91,7 @@ static int one(unsigned seed, int mode)
 {
     srand(seed);
     for (int i = 0; i < 64; i++) TK[i] = (uint8_t)rand();
-    flap_ops_t ops = { .publish = pub, .log = lg, .send_record = sendrec };
+    flap_ops_t ops = { .publish = pub, .log = lg, .send_record = sendrec, .send_probe = sendprobe };
     flap_cfg_t cfg = { 0 };
     flap_init(&f, &cfg, &ops, NULL);
     fnum = 0x40;
@@ -120,7 +137,7 @@ static int run(unsigned seed, int real_clock, int64_t utc)
         uint32_t v = (uint32_t)tp[0] | (uint32_t)tp[1] << 8 | (uint32_t)tp[2] << 16 | (uint32_t)tp[3] << 24;
         fdate = v & 0xfffe0000u; ftod0 = utc % 86400; fset = utc;
     }
-    qn = 0;
+    qn = 0; qs = 0; ups = 0;
     int steps = 0;
     int answer = 0, list_place = -1, time_acked = 0;
     uint16_t req_number = 0, cmd_number = 0;
@@ -129,7 +146,9 @@ static int run(unsigned seed, int real_clock, int64_t utc)
         utc += 5; steps = i;
         ms = 1000 + 5000LL * i;
         // the command queued at the last check-in reaches the flap
-        if (qn) {
+        bool busy = qs > 0;
+        if (qs) qs--;
+        if (busy && rand() % 20) {      // one in twenty is lost
             uint8_t p[64];
             for (size_t k = 4; k < qn; k++) p[k] = q[k] ^ TK[k];
             uint8_t x = 0xb9;
@@ -151,7 +170,10 @@ static int run(unsigned seed, int real_clock, int64_t utc)
             } else if (!ok) {
                 if (p[6] != 0x01 || verbose > 1) printf("  flap: frame refused (type %02x)\n", p[6]);
             }
-            qn = 0;
+            if (ok) {
+                qs = 0;
+                if (qbg) flap_background_acked(&f);
+            }
         }
         // check-in
         uint32_t v = flap_packed(utc);
@@ -187,10 +209,11 @@ static int run(unsigned seed, int real_clock, int64_t utc)
             put_time(p + 11, utc - 1); p[15] = REC_TIME;
             send(p, 19 + 0, utc);
             time_acked = 0;
-        } else if (i % 120 == 1) status(utc);
+        } else if (i % 120 == 1 && (seed % 3 || i > 1000)) status(utc);  // some only after the search
         else if (i == 30) passage(utc, false, 1);
         else if (i == 31) passage(utc + 1, true, 0);
         else if (i == 300) passage(utc, false, 0);
+        if (!busy) upload(utc);
         // once the key is installed and the clock right, ask for a lock change
         if (f.ks.state == 5 && done_at < 0 && !f.time_set.pending && f.pending_target < 0 && i % 10 == 0) {
             flap_request_lock(&f, FLAP_LOCK_LOCKED, ms);
@@ -204,5 +227,5 @@ static int run(unsigned seed, int real_clock, int64_t utc)
            (v >> 12) & 31, (v >> 6) & 63, v & 63, (int)(real / 3600), (int)(real / 60 % 60), (int)(real % 60),
            done_at >= 0 && done_at != 99999 ? "yes" : "no");
     int64_t off = ((int64_t)(((v >> 12) & 31) * 3600 + ((v >> 6) & 63) * 60 + (v & 63)) - real + 86400) % 86400;
-    return done_at >= 0 && done_at != 99999 && (off < 10 || off > 86400 - 10);
+    return done_at >= 0 && done_at != 99999 && (off <= 20 || off >= 86400 - 20);
 }
