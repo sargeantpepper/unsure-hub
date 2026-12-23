@@ -23,7 +23,7 @@ _Static_assert(offsetof(flap_state_t, records) == offsetof(flap_state_t, chip_ke
 _Static_assert(offsetof(flap_state_t, hub_curfew) ==
                offsetof(flap_state_t, records) + sizeof((flap_state_t){ 0 }.records),
                "the stored state changed");
-_Static_assert(sizeof(flap_state_t) == offsetof(flap_state_t, hub_curfew) + 4, "the stored state changed");
+_Static_assert(offsetof(flap_state_t, learnt) == offsetof(flap_state_t, hub_curfew) + 4, "the stored state changed");
 
 static const char *LOCK_NAMES[FLAP_LOCK_COUNT] = { "Unlocked", "Keep In", "Keep Out", "Locked", "Curfew" };
 
@@ -580,7 +580,8 @@ bool flap_in_curfew(const flap_t *f, flap_time_t t)
 bool flap_state_size_ok(size_t size)
 {
     // the state only grows at its end: one size per earlier layout
-    return size == sizeof(flap_state_t) || size == offsetof(flap_state_t, hub_curfew) ||
+    return size == sizeof(flap_state_t) || size == offsetof(flap_state_t, learnt) ||
+           size == offsetof(flap_state_t, hub_curfew) ||
            size == offsetof(flap_state_t, records) || size == offsetof(flap_state_t, chip_key);
 }
 
@@ -597,6 +598,7 @@ void flap_init(flap_t *f, const flap_cfg_t *cfg, const flap_ops_t *ops, const fl
         f->st.lock_mode = FLAP_LOCK_UNKNOWN;
     }
     f->last24_dir = -1;
+    f->ks.ci_min = f->ks.edge_min = -1;
     f->pending_target = -1;
     f->curfew_sent = f->curfew_applied = -1;    // applied again after a restart
     snprintf(f->cmd_status, sizeof f->cmd_status, "idle");
@@ -2554,50 +2556,43 @@ static bool hear_battery(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, i
     return true;
 }
 
-// ---- Experimental: the command key of a flap using records from its own reports ----
-// Every byte of a report from byte 4 on is XORed with the keystream of the session, the same
-// at a given offset in the commands, so bytes whose value in the clear is known give the key:
-//   4      the length (n - 2), in every report
-//   6..8   a passage report's first record: its length 0x1e, its type 0x13, a zero
-//   9, 10  the number of a request, repeated by the flap in its acknowledgement (or seeded)
-//   11..14 the record time, written 0 to 12 s before it is heard: the keys these delays give,
-//          kept while each new record gives them too, narrow down to a few (low bits of 11)
-//   15..20 the record 0x09 a flap writes when a session starts, data 0b 88 13 00 00 (5000 ms),
-//          and passage bytes 15..18, all zero
-//   21, 22 the number of the flap's first memory record, found by acknowledging it (step 3)
-//   23..31 the record without a chip: direction 02 02 (the calibration), chip and type zero
-// Step 3 (2026-12-16, after a memory request found by trying its 256 checksums was answered):
-// send the memory request once (one per candidate of key byte 11), let the flap answer, then
-// acknowledge its first memory record, trying the numbers after the latest record seen (the
-// record comes second, after the acknowledgement of the request, where the key of its number
-// is not known); the next records come first in their reports, numbered with known key bytes,
-// and give bytes 21 and 22 from their target. Requests and acknowledgements only read.
-static const struct {
-    uint8_t hdr[2];
-    uint8_t k4, k6_8[3], raw5, k9, k10, k15_20[6];
-    uint32_t k11_14;            // key bytes 11..14 (byte 11 first), 0 = from the record times
-    uint8_t second_raw[2];      // a memory record the flap waits to have acknowledged, if any
-    uint8_t guess_from;
-    bool has21_31;
-    uint8_t k21_31[11];
-} KS_SEEDS[] = {
-    // session c93f: 15..19 from its record 0x09 of 2026-12-13 21:03:25, 9 and 10 from the
-    // acknowledgement of 2026-12-16 19:37:09, 20 from the memory record after it, which the flap
-    // still waits to have acknowledged (check-in flags 03 since): numbered after the passage
-    // 0x00c9 of 09:48, before 0x00d3 of 20:00. Byte 11: the accepted request was sent with 33,
-    // and its checksum (XOR 207) only fits with 30 once 9, 10, 16 and 17 are known; with 30 the
-    // acknowledgement and the memory record both read 19:37:10
-    // 2026-12-16 20:41: its memory read: 21 from the target of Barry's record (chip type 01),
-    // 22 from the number of the first memory record (00d5), checked by the checksums of the
-    // memory records 00d6..00df; 23..31 from the record without a chip. The whole key of a
-    // command: installed as the command key
-    { { 0xc9, 0x3f }, 0xc4, { 0x4d, 0x02, 0xde }, 0xb4, 0x28, 0x82, { 0xc2, 0x4c, 0xc7, 0xf1, 0x68, 0xae },
-      0xa643a630u, { 0, 0 }, 0, true, { 0x53, 0x5e, 0xaf, 0x23, 0x95, 0xd4, 0xba, 0xe8, 0x7b, 0x90, 0xcd } },
-};
+// ---- the command key of a flap using records, from its own reports (keysearch) ----
+// Every byte of a report from byte 4 on is XORed with the keystream of the session, the same at a
+// given offset in the commands, so the bytes whose value in the clear is known give the key. A
+// session number always has the same keystream: a flap going back to a session it used before
+// (after a battery change, say) has the key it had then, so the keys learnt are kept by session
+// (st.learnt) and used again once a report of the session checks against them.
+//
+// Learnt without sending anything:
+//   4       the length (n - 2), in every report
+//   6..8    a status report (57 bytes): its record length 0x18, type 0x0c, a zero; or a passage:
+//           length 0x1e, type 0x13, a zero
+//   10      a status or a passage: the high byte of its number, 0 (checked by step 2's answer)
+//   11..14  the record time: the clock of the flap, read from the check-ins (minute in the clear,
+//           seconds from when it changes), with the real date if it is the real time, else the
+//           date of a clock the flap restarted (all zero): the keys the delays of 0 to 12 s
+//           give, kept while each new record gives them too
+//   15..18  a passage: zeros; 17, 18 also a status (its battery has 4 bytes, the top 2 zero)
+//   21, 22  a status: zeros; 22 also a passage
+//   23, 24  a passage of a pet going out (the calibration: direction 00 00)
+//   25..31  a status: zeros, 31 0x18; or the record without a chip: chip and type zero
+// Then (step 2) memory requests, their checksum XORed with 0..255 in turn: a wrong key byte at
+// 9..13 only changes the number, the time and the checksum the flap checks, so one of the 256 is
+// right. The flap acknowledges it with the number it read, which gives 9 and 10, and so the XOR
+// of the errors at 11..13 (tfold), which every command then folds into its checksum. Its answer
+// lists the memory, one record at a time once the previous one is acknowledged (the flap does
+// not check the number of an acknowledgement); the records give 19, 20 (an empty place: target
+// 00 x6 07) and 23, 24 (the place, counted from 1, and the end, 0). Once 4 and 6..24 are known,
+// the key is installed as the command key, with the fold in byte 13, and the clock of the flap
+// is set: its minute in the check-ins then tells the error of byte 11, which is fixed and the
+// clock set again. Requests, acknowledgements and the clock change no setting of the flap.
 
-enum { KS_WAIT, KS_REQUEST, KS_ACK_GUESS, KS_LIST, KS_DONE };
+enum { KS_WAIT, KS_SEARCH, KS_REQUEST, KS_LIST, KS_CLOCK, KS_DONE };
 
-static void ks_answer(flap_t *f, const uint8_t *b, size_t n);
+#define KS_TRIES        256
+#define KS_SPACING      2       // check-ins left free after each command, for the flap to talk
+#define KS_NEED_SEARCH  (1u << 4 | 0x7u << 6 | 1u << 10 | 0x7u << 15)
+#define KS_COMMAND      (1u << 4 | 0x7ffffu << 6)
 
 static void ks_set(flap_t *f, unsigned i, uint8_t v)
 {
@@ -2605,15 +2600,31 @@ static void ks_set(flap_t *f, unsigned i, uint8_t v)
     f->ks.known |= 1u << i;
 }
 
+// An assumption: replaces an earlier one, never a byte heard in the clear.
+static void ks_guess(flap_t *f, unsigned i, uint8_t v)
+{
+    if ((f->ks.known >> i) & 1 && !((f->ks.maybe >> i) & 1)) return;
+    ks_set(f, i, v);
+    f->ks.maybe |= 1u << i;
+}
+
 static bool ks_has(const flap_t *f, unsigned i)
 {
     return (f->ks.known >> i) & 1;
 }
 
-static void ks_log_key(flap_t *f, const uint8_t *hdr)
+static void ks_hex(const uint8_t *b, size_t n, char *out, size_t size)
+{
+    size_t m = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < n && m + 3 <= size; i++) m += (size_t)snprintf(out + m, size - m, "%02x", b[i]);
+}
+
+static void ks_log_key(flap_t *f)
 {
     char line[sizeof f->ks.shown];
-    size_t len = (size_t)snprintf(line, sizeof line, "KEYSEARCH %02x%02x t%u k4..31", hdr[0], hdr[1], f->ks.tkeys);
+    size_t len = (size_t)snprintf(line, sizeof line, "KEYSEARCH %02x%02x t%u k4..31", f->ks.hdr[0], f->ks.hdr[1],
+                                  f->ks.tkeys);
     for (unsigned i = 4; i < 32 && len + 3 < sizeof line; i++) {
         if (i == 5) continue;
         len += (size_t)snprintf(line + len, sizeof line - len, ks_has(f, i) ? " %02x" : " ??", f->ks.k[i]);
@@ -2624,69 +2635,212 @@ static void ks_log_key(flap_t *f, const uint8_t *hdr)
     }
 }
 
-// Forgets the key of another session, and sets what is known of this one.
+// ---- the clock of the flap ----
+
+// The time of day of the flap at `utc` in seconds, -1 while its seconds are not known.
+static int32_t ks_flap_tod(const flap_t *f, int64_t utc)
+{
+    if (f->ks.edge_min < 0) return -1;
+    int64_t s = (int64_t)f->ks.edge_min * 60 + (utc - f->ks.edge_utc);
+    return (int32_t)(((s % 86400) + 86400) % 86400);
+}
+
+// True if the clock of the flap shows the real time (UTC, within 2 minutes).
+static bool ks_flap_real(const flap_t *f, int64_t utc)
+{
+    int32_t tod = ks_flap_tod(f, utc);
+    if (tod < 0) return false;
+    int32_t d = tod - (int32_t)(((utc % 86400) + 86400) % 86400);
+    if (d < 0) d = -d;
+    return d < 120 || d > 86400 - 120;
+}
+
+// The record time the flap writes at `utc`, packed as in its records.
+static void ks_pack_flap(const flap_t *f, int64_t utc, uint8_t out[4])
+{
+    if (ks_flap_real(f, utc)) {
+        rec_pack_time(utc, out);
+        return;
+    }
+    // a clock the flap restarted: its date stays zero
+    int32_t tod = ks_flap_tod(f, utc);
+    uint32_t v = (uint32_t)(tod / 3600) << 12 | (uint32_t)(tod / 60 % 60) << 6 | (uint32_t)(tod % 60);
+    for (unsigned i = 0; i < 4; i++) out[i] = (uint8_t)(v >> (8 * i));
+}
+
+// A check-in: the minute of the flap's clock, in the clear (bytes 4, 5).
+static void ks_clock(flap_t *f, const uint8_t *b, size_t n, int64_t utc)
+{
+    if (n < 6 || b[4] >= 24 || b[5] >= 60) return;
+    int16_t min = (int16_t)(b[4] * 60 + b[5]);
+    // the minute changed since the check-in before, 5 s earlier: it began in between
+    if (f->ks.ci_min >= 0 && min == (f->ks.ci_min + 1) % 1440 && utc - f->ks.ci_utc <= 15) {
+        f->ks.edge_min = min;
+        f->ks.edge_utc = (f->ks.ci_utc + utc + 1) / 2;
+    } else if (f->ks.edge_min >= 0 && ks_flap_tod(f, utc) / 60 != min &&
+               ks_flap_tod(f, utc + 5) / 60 != min && ks_flap_tod(f, utc - 5) / 60 != min) {
+        f->ks.edge_min = -1;    // the clock was set: wait for its next minute
+        f->ks.tkeys = 0;
+    }
+    f->ks.ci_min = min;
+    f->ks.ci_utc = utc;
+}
+
+// ---- the keys learnt, by session ----
+
+static rec_key_t *ks_learnt(flap_t *f, const uint8_t hdr[2])
+{
+    for (unsigned i = 0; i < FLAP_LEARNT_KEYS; i++) {
+        rec_key_t *k = &f->st.learnt[i];
+        if (k->valid && !memcmp(k->hdr, hdr, 2)) return k;
+    }
+    return NULL;
+}
+
+static void ks_remember(flap_t *f, const rec_key_t *key)
+{
+    rec_key_t *slot = ks_learnt(f, key->hdr);
+    for (unsigned i = 0; !slot && i < FLAP_LEARNT_KEYS; i++) {
+        if (!f->st.learnt[i].valid) slot = &f->st.learnt[i];
+    }
+    if (!slot) {    // full: the oldest goes
+        memmove(&f->st.learnt[0], &f->st.learnt[1], sizeof f->st.learnt[0] * (FLAP_LEARNT_KEYS - 1));
+        slot = &f->st.learnt[FLAP_LEARNT_KEYS - 1];
+    }
+    *slot = *key;
+    f->dirty = true;
+}
+
+// Forgets the key of another session, and takes the one learnt before for this one, if any.
 static void ks_seed(flap_t *f, const uint8_t *hdr)
 {
+    int16_t ci_min = f->ks.ci_min, edge_min = f->ks.edge_min;
+    int64_t ci_utc = f->ks.ci_utc, edge_utc = f->ks.edge_utc;
     memset(&f->ks, 0, sizeof f->ks);
+    f->ks.ci_min = ci_min;
+    f->ks.ci_utc = ci_utc;
+    f->ks.edge_min = edge_min;
+    f->ks.edge_utc = edge_utc;
     memcpy(f->ks.hdr, hdr, 2);
-    for (size_t s = 0; s < sizeof KS_SEEDS / sizeof KS_SEEDS[0]; s++) {
-        if (memcmp(KS_SEEDS[s].hdr, hdr, 2)) continue;
-        ks_set(f, 4, KS_SEEDS[s].k4);
-        ks_set(f, 6, KS_SEEDS[s].k6_8[0]);
-        ks_set(f, 7, KS_SEEDS[s].k6_8[1]);
-        ks_set(f, 8, KS_SEEDS[s].k6_8[2]);
-        f->ks.raw5 = KS_SEEDS[s].raw5;
-        ks_set(f, 9, KS_SEEDS[s].k9);
-        ks_set(f, 10, KS_SEEDS[s].k10);
-        for (unsigned i = 0; i < 6; i++) ks_set(f, 15 + i, KS_SEEDS[s].k15_20[i]);
-        if (KS_SEEDS[s].k11_14) {
-            f->ks.tkey[0] = KS_SEEDS[s].k11_14;
-            f->ks.tkeys = 1;
-            for (unsigned i = 0; i < 4; i++) ks_set(f, 11 + i, (uint8_t)(f->ks.tkey[0] >> (8 * i)));
-        }
-        if (KS_SEEDS[s].has21_31) {
-            for (unsigned i = 0; i < 11; i++) ks_set(f, 21 + i, KS_SEEDS[s].k21_31[i]);
-        }
-        if (KS_SEEDS[s].second_raw[0] || KS_SEEDS[s].second_raw[1]) {
-            f->ks.second = LONG_HEADER + 12;
-            memcpy(f->ks.second_raw, KS_SEEDS[s].second_raw, 2);
-            f->ks.guess_from = KS_SEEDS[s].guess_from;
-        }
+    // the command key installed before the keys were kept by session
+    rec_key_t *current = &f->st.records.key;
+    if (current->valid && !ks_learnt(f, current->hdr)) ks_remember(f, current);
+    const rec_key_t *k = ks_learnt(f, hdr);
+    if (!k) return;
+    for (unsigned i = 4; i < REC_KEY_LEN; i++) {
+        if (i != 5) ks_set(f, i, k->k[i]);
     }
+    f->ks.raw5 = k->raw5;
+    f->ks.maybe = KS_COMMAND;   // until a report checks against it
+    f->ks.verify = true;
+    flog(f, "KEYSEARCH session %02x%02x: key learnt before, checked against its next report", hdr[0], hdr[1]);
+}
+
+// ---- reports ----
+
+static void ks_answer(flap_t *f, const uint8_t *b, size_t n);
+static void ks_install(flap_t *f);
+
+// A key byte heard in the clear, `v`: a byte taken before from an assumption must agree.
+static bool ks_check(flap_t *f, unsigned i, uint8_t v)
+{
+    if (!ks_has(f, i)) {
+        ks_set(f, i, v);
+        return true;
+    }
+    if (f->ks.k[i] == v || ((f->ks.maybe >> i) & 1 && !f->ks.verify)) {
+        f->ks.k[i] = v;         // heard in the clear: replaces an assumption
+        f->ks.maybe &= ~(1u << i);
+        return true;
+    }
+    return false;
+}
+
+// The key learnt before for this session does not decode its reports: learnt again.
+static void ks_forget(flap_t *f, const char *why)
+{
+    rec_key_t *k = ks_learnt(f, f->ks.hdr);
+    if (k) {
+        k->valid = 0;
+        f->dirty = true;
+    }
+    rec_key_t *current = &f->st.records.key;
+    if (current->valid && !memcmp(current->hdr, f->ks.hdr, 2)) {
+        current->valid = 0;
+        f->dirty = true;
+    }
+    uint8_t hdr[2] = { f->ks.hdr[0], f->ks.hdr[1] };
+    ks_seed(f, hdr);
+    flog(f, "KEYSEARCH key of session %02x%02x forgotten (%s): learning it again", hdr[0], hdr[1], why);
+}
+
+static bool ks_long(size_t n)
+{
+    return n >= LONG_HEADER + LONG_RECORD + 1 && (n - LONG_HEADER - 1) % LONG_RECORD == 0;
 }
 
 static void ks_report(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
 {
     if (n < 19 || n > 127 || b[0] != 0x01) return;
     if (memcmp(f->ks.hdr, b + 2, 2)) ks_seed(f, b + 2);
+    bool relearnt = f->ks.verify;
     f->ks.raw5 = b[5];
-    ks_set(f, 4, b[4] ^ (uint8_t)(n - 2));
-    bool long_report = n >= LONG_HEADER + LONG_RECORD + 1 && (n - LONG_HEADER - 1) % LONG_RECORD == 0;
-    // a passage: the first record has the length and type of one (checked once they are known)
-    bool passage = long_report && (!ks_has(f, 7) || (b[7] ^ f->ks.k[7]) == 0x13);
-    if (passage) {
-        if (!ks_has(f, 6)) ks_set(f, 6, b[6] ^ 0x1e);
-        if (!ks_has(f, 7)) ks_set(f, 7, b[7] ^ 0x13);
-        if (!ks_has(f, 8)) ks_set(f, 8, b[8]);
-        if (ks_has(f, 9) && ks_has(f, 10)) {
-            uint16_t number = (uint16_t)((b[9] ^ f->ks.k[9]) | (b[10] ^ f->ks.k[10]) << 8);
-            if (number > f->ks.last_number || f->ks.last_number - number > 0x8000) f->ks.last_number = number;
-        }
+    if (!ks_check(f, 4, b[4] ^ (uint8_t)(n - 2))) {
+        ks_forget(f, "byte 4");
+        ks_set(f, 4, b[4] ^ (uint8_t)(n - 2));
+        relearnt = false;
+    }
+    bool status = n == 57 && (!ks_has(f, 7) || (b[7] ^ f->ks.k[7]) == 0x0c);
+    bool passage = ks_long(n) && (!ks_has(f, 7) || (b[7] ^ f->ks.k[7]) == 0x13);
+    bool ok = true;
+    if (status) {
+        ok = ks_check(f, 6, b[6] ^ 0x18) && ks_check(f, 7, b[7] ^ 0x0c) && ks_check(f, 8, b[8]) &&
+             ks_check(f, 17, b[17]) && ks_check(f, 18, b[18]) && ks_check(f, 21, b[21]) && ks_check(f, 22, b[22]);
+        for (unsigned i = 25; ok && i < 31; i++) ok = ks_check(f, i, b[i]);
+        if (ok) ok = ks_check(f, 31, b[31] ^ 0x18);
+        ks_guess(f, 10, b[10]);
+    } else if (passage) {
+        ok = ks_check(f, 6, b[6] ^ 0x1e) && ks_check(f, 7, b[7] ^ 0x13) && ks_check(f, 8, b[8]);
+        for (unsigned i = 15; ok && i < 19; i++) ok = ks_check(f, i, b[i]);
+        if (ok) ok = ks_check(f, 22, b[22]);
+        ks_guess(f, 10, b[10]);
+        // the direction of a pet going out, and the record without a chip, as the flap code found
+        // them: 23, 24 and 25..31 (taken as assumptions: the flap code may still correct them)
         const flap_chip_key_t *k = &f->st.chip_key;
         const flap_calib_t *c = &f->st.calib;
-        if (!memcmp(k->hdr, b + 2, 2) && (k->known & 1) && !memcmp(c->hdr, b + 2, 2) && (c->out_known & 1)) {
-            ks_set(f, 23, c->out[0][0]);
-            ks_set(f, 24, c->out[0][1]);
-            for (unsigned i = 0; i < FLAP_CHIP_LEN; i++) ks_set(f, 25 + i, k->key[0][i]);
-            if (!memcmp(b + 25, k->key[0], FLAP_CHIP_LEN)) ks_set(f, 31, b[31]);
+        if (ok && !memcmp(c->hdr, b + 2, 2) && (c->out_known & 1)) {
+            ks_guess(f, 23, c->out[0][0]);
+            ks_guess(f, 24, c->out[0][1]);
+        }
+        if (ok && !memcmp(k->hdr, b + 2, 2) && (k->known & 1)) {
+            for (unsigned i = 0; i < FLAP_CHIP_LEN; i++) ks_guess(f, 25 + i, k->key[0][i]);
         }
     }
-    // the record time, in the first record of any report
-    if (t.valid && (passage || f->ks.tkeys) && f->ks.tkeys != 1) {
+    if (!ok) {
+        if (relearnt || ks_learnt(f, f->ks.hdr)) ks_forget(f, "a report does not decode");
+        return;
+    }
+    if (relearnt && (status || passage)) {
+        // the key learnt before decodes this report: the command key again
+        f->ks.maybe = 0;
+        f->ks.verify = false;
+        f->ks.tkeys = 1;
+        f->ks.tkey[0] = (uint32_t)f->ks.k[11] | (uint32_t)f->ks.k[12] << 8 | (uint32_t)f->ks.k[13] << 16 |
+                        (uint32_t)f->ks.k[14] << 24;
+        flog(f, "KEYSEARCH session %02x%02x: the key learnt before checks", b[2], b[3]);
+        ks_install(f);
+        // its clock restarted with the batteries: set it
+        f->ks.state = KS_CLOCK;
+        f->ks.clock_tries = 0;
+        f->ks.clock_utc = 0;
+        return;
+    }
+    // the record time, in the first record of a status or a passage
+    if (t.valid && (status || passage) && f->ks.state == KS_WAIT && ks_flap_tod(f, t.utc) >= 0) {
         uint32_t mine[13];
         for (unsigned d = 0; d < 13; d++) {
             uint8_t tp[4];
-            rec_pack_time(t.utc - d, tp);
+            ks_pack_flap(f, t.utc - d, tp);
             mine[d] = (uint32_t)(b[11] ^ tp[0]) | (uint32_t)(b[12] ^ tp[1]) << 8 |
                       (uint32_t)(b[13] ^ tp[2]) << 16 | (uint32_t)(b[14] ^ tp[3]) << 24;
         }
@@ -2704,234 +2858,285 @@ static void ks_report(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
             kept = 13;
         }
         f->ks.tkeys = (uint8_t)kept;
-        uint32_t k = f->ks.tkey[0];
-        for (unsigned i = 0; i < 4; i++) ks_set(f, 11 + i, (uint8_t)(k >> (8 * i)));
+        for (unsigned i = 0; i < 4; i++) ks_guess(f, 11 + i, (uint8_t)(f->ks.tkey[0] >> (8 * i)));
+        for (unsigned i = 0; i < 4; i++) f->ks.k[11 + i] = (uint8_t)(f->ks.tkey[0] >> (8 * i));
     }
-    if (n == 21 && ks_has(f, 6) && ks_has(f, 7) && (b[6] ^ f->ks.k[6]) == 0x0d && (b[7] ^ f->ks.k[7]) == 0x09) {
-        static const uint8_t data[5] = { 0x0b, 0x88, 0x13, 0x00, 0x00 };
-        for (unsigned i = 0; i < 5; i++) ks_set(f, 15 + i, b[15 + i] ^ data[i]);
-        flog(f, "KEYSEARCH record 0x09 heard: key bytes 15..19 from it");
-    }
-    ks_log_key(f, b + 2);
-    if (!passage && n != 57 && n != 21) ks_answer(f, b, n);
+    ks_log_key(f);
+    if (!status && !passage) ks_answer(f, b, n);
 }
 
-static rec_key_t ks_key(const flap_t *f, uint32_t tkey)
+// The key as far as it is known, for a command: unknown bytes 0.
+static rec_key_t ks_key(const flap_t *f)
 {
     rec_key_t key = { .valid = 1, .raw5 = f->ks.raw5 };
     memcpy(key.hdr, f->ks.hdr, 2);
     for (unsigned i = 4; i < REC_KEY_LEN; i++) key.k[i] = ks_has(f, i) ? f->ks.k[i] : 0;
-    for (unsigned i = 0; i < 4; i++) key.k[11 + i] = (uint8_t)(tkey >> (8 * i));
     return key;
 }
 
-static void ks_hex(const uint8_t *b, size_t n, char *out, size_t size)
+// Sends a request or an acknowledgement (18 bytes: the time at 10..13, the checksum at 17)
+// built with ks_key, the errors of the key folded into its checksum.
+static bool ks_send(flap_t *f, uint8_t *frame, size_t n, uint8_t fold, const char *what)
 {
-    size_t m = 0;
-    for (size_t i = 0; i < n && m + 3 <= size; i++) m += (size_t)snprintf(out + m, size - m, "%02x", b[i]);
+    frame[n - 1] ^= fold;
+    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, n, true)) return false;
+    char hex[2 * 32 + 1];
+    ks_hex(frame, n, hex, sizeof hex);
+    flog(f, "KEYSEARCH %s queued: %s", what, hex);
+    f->ks.wait = KS_SPACING;
+    return true;
 }
 
-// Bytes 4 and 6..24: all a command needs.
-#define KS_COMMAND (1u << 4 | 0x7ffffu << 6)
-static bool ks_complete(const flap_t *f)
-{
-    return (f->ks.known & KS_COMMAND) == KS_COMMAND && f->ks.tkeys == 1;
-}
-
-// A memory record first in a 26 byte report: the flap's checksum (byte 25, XOR of the bytes
-// 4..24 but 5, and 0xbe) gives key byte 21 once the others are known (its target ends in the
-// chip type 01 or 03, or 07 for the flap). Returns true if the key checks against it.
-static bool ks_checksum(flap_t *f, const uint8_t *b, size_t n)
-{
-    const uint32_t need = 1u << 4 | 0x7fffffu << 6;     // 4, 6..28: 25 is the checksum's key
-    if (n != 26 || (f->ks.known & (need & ~(1u << 21))) != (need & ~(1u << 21))) return false;
-    uint8_t x = 0xbe;
-    for (unsigned i = 4; i < 25; i++) {
-        if (i != 5 && i != 21) x ^= b[i] ^ f->ks.k[i];
-    }
-    uint8_t p21 = x ^ b[25] ^ f->ks.k[25];
-    if (!ks_has(f, 21)) {
-        if (p21 != 0x01 && p21 != 0x03 && p21 != 0x07) return false;
-        ks_set(f, 21, b[21] ^ p21);
-        flog(f, "KEYSEARCH key byte 21 from the checksum of a memory record");
-        return true;
-    }
-    return (b[21] ^ f->ks.k[21]) == p21;
-}
-
+// Installs the key as the command key of the session, and keeps it.
 static void ks_install(flap_t *f)
 {
     rec_key_t *current = &f->st.records.key;
-    rec_key_t key = ks_key(f, f->ks.tkey[0]);
+    rec_key_t key = ks_key(f);
     key.number = 0x0400;
-    if (current->valid && !memcmp(current->hdr, key.hdr, 2) && !memcmp(current->k, key.k, sizeof key.k)) {
-        f->ks.state = KS_DONE;
-        return;
-    }
     if (current->valid && !memcmp(current->hdr, key.hdr, 2) && current->number > key.number) {
         key.number = current->number;
     }
+    bool same = current->valid && !memcmp(current->hdr, key.hdr, 2) && !memcmp(current->k, key.k, sizeof key.k);
     *current = key;
+    ks_remember(f, &key);
     f->dirty = true;
-    f->ks.state = KS_DONE;
-    flog(f, "KEYSEARCH command key installed: Command key learnt for session %02x%02x", key.hdr[0], key.hdr[1]);
-    publish(f, FLAP_PUB_ALL, 0);
+    if (!same) {
+        flog(f, "KEYSEARCH command key installed: Command key learnt for session %02x%02x", key.hdr[0], key.hdr[1]);
+        publish(f, FLAP_PUB_ALL, 0);
+    }
 }
 
-// At each check-in: send the next command of the step, or let the flap talk.
-#define KS_NEED (1u << 4 | 0x7u << 6 | 0x3u << 9 | 0xfu << 11 | 0x7u << 15)
-static void ks_checkin(flap_t *f, flap_time_t t, int64_t now_ms)
+// ---- check-ins: the steps that send ----
+
+static void ks_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms)
 {
-    if (f->ks.state == KS_DONE || !t.valid) return;
+    if (!t.valid) return;
+    ks_clock(f, b, n, t.utc);
     static const uint8_t none[2] = { 0, 0 };
-    if (!memcmp(f->ks.hdr, none, 2) && memcmp(f->st.chip_key.hdr, none, 2)) ks_seed(f, f->st.chip_key.hdr);
-    // the whole key known (seeded) before anything was asked: install it
-    if (f->ks.state == KS_WAIT && ks_complete(f)) {
-        ks_install(f);
-        return;
-    }
-    // the memory read is over once the flap sends no more records: install what it gave
-    if (f->ks.state == KS_LIST && !f->ks.ack_due && !f->ks.wait) {
-        if (++f->ks.idle >= 4) {
-            if (ks_complete(f)) ks_install(f);
-            else {
-                f->ks.state = KS_DONE;
-                flog(f, "KEYSEARCH memory read over, key incomplete: stopped");
-            }
-        }
-        return;
-    }
-    if (f->ks.state == KS_WAIT) {
-        if ((f->ks.known & KS_NEED) != KS_NEED || f->ks.tkeys > 4 || !f->ks.tkeys) return;
-        if (!f->ks.first_ms) {
-            f->ks.first_ms = now_ms;
-            flog(f, "KEYSEARCH step 3 ready for session %02x%02x: starting in a minute", f->ks.hdr[0],
-                 f->ks.hdr[1]);
-        }
-        if (now_ms - f->ks.first_ms < 60000) return;
-        // a memory record left waiting: acknowledge it first, else ask for the memory
-        f->ks.state = f->ks.second ? KS_ACK_GUESS : KS_REQUEST;
-        if (f->ks.second) {
-            flog(f, "KEYSEARCH acknowledging the memory record the flap waits with, numbers from %04x",
-                 f->ks.guess_from);
-        }
-    }
+    if (!memcmp(f->ks.hdr, none, 2) || f->ks.state == KS_DONE) return;
     if (f->ks.wait) {
         f->ks.wait--;
         return;
     }
     uint8_t frame[REC_REQUEST_LEN];
-    char hex[2 * REC_REQUEST_LEN + 1];
-    if (f->ks.state == KS_REQUEST) {
-        if (f->ks.tries >= 3 * f->ks.tkeys) {
+    switch (f->ks.state) {
+    case KS_WAIT: {
+        // a command key that works for this session: nothing to learn
+        if (flap_command_key_ready(f) && !memcmp(f->st.records.key.hdr, f->ks.hdr, 2)) {
+            f->ks.state = KS_DONE;
+            return;
+        }
+        // the time key need not be exact: its errors at 11..13 are in the checksum the search
+        // tries; byte 14 (the year) is the same for every candidate
+        if ((f->ks.known & KS_NEED_SEARCH) != KS_NEED_SEARCH || !f->ks.tkeys) return;
+        if (!f->ks.first_ms) {
+            f->ks.first_ms = now_ms;
+            flog(f, "KEYSEARCH session %02x%02x: memory requests start in a minute (clock of the flap %s)",
+                 f->ks.hdr[0], f->ks.hdr[1], ks_flap_real(f, t.utc) ? "real" : "restarted");
+        }
+        if (now_ms - f->ks.first_ms < 60000) return;
+        f->ks.state = KS_SEARCH;
+        f->ks.tries = 0;
+        break;
+    }
+    case KS_SEARCH: {
+        if (f->ks.tries >= KS_TRIES) {
+            f->ks.state = KS_DONE;
+            flog(f, "KEYSEARCH no answer to %u memory requests: stopped", KS_TRIES);
+            return;
+        }
+        // key byte 9 unknown: taken as 0, the error only changes the number's high byte
+        rec_key_t key = ks_key(f);
+        if (!(f->ks.known >> 9 & 1)) key.k[9] = 0;
+        uint8_t x = (uint8_t)f->ks.tries;
+        rec_build_list_request(&key, (uint16_t)(0x0200 + x), t.utc, frame);
+        frame[sizeof frame - 1] ^= x;
+        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) return;
+        f->ks.k10_sent = f->ks.k[10];
+        f->ks.wait = KS_SPACING;
+        if (x % 32 == 0) flog(f, "KEYSEARCH memory request %u/%u queued", x + 1u, KS_TRIES);
+        f->ks.tries++;
+        return;
+    }
+    case KS_REQUEST: {
+        if (f->ks.tries >= 3) {
             f->ks.state = KS_DONE;
             flog(f, "KEYSEARCH no answer to the memory request: stopped");
             return;
         }
-        unsigned v = f->ks.tries % f->ks.tkeys;
-        rec_key_t key = ks_key(f, f->ks.tkey[v]);
-        uint16_t number = (uint16_t)(0x0300 + f->ks.tries);
-        rec_build_list_request(&key, number, t.utc, frame);
-        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) return;
-        f->ks.req_number[v & 3] = number;
-        f->ks.tries++;
-        f->ks.wait = 3;
-        ks_hex(frame, sizeof frame, hex, sizeof hex);
-        flog(f, "KEYSEARCH memory request %04x (time key %u of %u) queued: %s", number, v + 1, f->ks.tkeys, hex);
-    } else if (f->ks.state == KS_ACK_GUESS || (f->ks.state == KS_LIST && f->ks.ack_due)) {
-        uint16_t number;
-        if (f->ks.state == KS_ACK_GUESS) {
-            // a record left waiting is numbered within a few of the hint; after a request, any
-            if (f->ks.guesses >= (f->ks.tries ? 256 : 32)) {
-                // none taken: if it was a record left waiting, ask for the memory instead
-                bool seeded = !f->ks.tries;
-                f->ks.state = seeded ? KS_REQUEST : KS_DONE;
-                f->ks.second = 0;
-                flog(f, "KEYSEARCH no acknowledgement of the memory record was taken%s",
-                     seeded ? ": asking for the memory instead" : ": stopped");
+        rec_key_t key = ks_key(f);
+        rec_build_list_request(&key, (uint16_t)(0x0300 + f->ks.tries), t.utc, frame);
+        if (ks_send(f, frame, sizeof frame, f->ks.tfold, "memory request")) f->ks.tries++;
+        return;
+    }
+    case KS_LIST: {
+        if (f->ks.ack_due) {
+            rec_key_t key = ks_key(f);
+            rec_build_ack_of(&key, f->ks.ack_number, t.utc, 0x11, frame);
+            if (ks_send(f, frame, sizeof frame, f->ks.tfold, "acknowledgement of a memory record")) {
+                f->ks.ack_due = false;
+                f->ks.idle = 0;
+            }
+            return;
+        }
+        // the memory read is over once the flap sends no more records
+        if (++f->ks.idle < 4) return;
+        if ((f->ks.known & KS_COMMAND) != KS_COMMAND) {
+            f->ks.state = KS_DONE;
+            flog(f, "KEYSEARCH memory read over, key incomplete: stopped");
+            return;
+        }
+        // the errors of 11..13 folded into 13: the checksum of every command is right
+        f->ks.k[13] ^= f->ks.tfold;
+        f->ks.tfold = 0;
+        ks_install(f);
+        f->ks.state = KS_CLOCK;
+        f->ks.clock_tries = 0;
+        f->ks.clock_utc = 0;
+        return;
+    }
+    case KS_CLOCK: {
+        // the clock set with the key: its minute tells the error of key byte 11 (minute bits 2..5,
+        // hour bits 0..3) and of byte 12's bit 0 (hour bit 4); the date stays as the errors left it
+        if (!f->ks.clock_utc) {
+            if (f->ks.clock_tries >= 3) {
+                f->ks.state = KS_DONE;
+                flog(f, "KEYSEARCH the clock of the flap could not be set right: done without it");
                 return;
             }
-            // the numbers after the latest record seen first, then the others
-            number = (uint16_t)((f->ks.guess_from + f->ks.guesses) & 0xff);
-            f->ks.guess = number;
-        } else {
-            number = f->ks.ack_number;
+            if (!f->utc || f->time_set.pending || f->pending_target >= 0 || f->pending_pet) return;
+            flap_set_time(f, now_ms, 0);
+            if (!f->time_set.pending) return;
+            f->ks.clock_utc = t.utc;
+            f->ks.clock_tries++;
+            f->ks.wait = 3;
+            return;
         }
-        rec_key_t key = ks_key(f, f->ks.tkey[0]);
-        rec_build_ack_of(&key, number, t.utc, 0x11, frame);
-        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) return;
-        if (f->ks.state == KS_ACK_GUESS) f->ks.guesses++;
-        else f->ks.ack_due = false;
-        f->ks.wait = 2;
-        ks_hex(frame, sizeof frame, hex, sizeof hex);
-        flog(f, "KEYSEARCH acknowledgement of memory record %04x queued: %s", number, hex);
+        if (f->time_set.pending || n < 6 || b[4] >= 24 || b[5] >= 60) return;
+        if (strncmp(f->time_set.status, "acknowledged", 12)) {
+            flog(f, "KEYSEARCH the time command was not acknowledged: sent again");
+            f->ks.clock_utc = 0;
+            return;
+        }
+        int64_t at = f->ks.clock_utc;
+        int32_t real = (int32_t)(((t.utc % 86400) + 86400) % 86400) / 60;
+        int32_t shown = b[4] * 60 + b[5];
+        int32_t d = ((shown - real) % 1440 + 1440) % 1440;
+        // the command left at the next check-in, 5 s after it was built: a minute less is right
+        if (!d || d == 1439) {
+            f->ks.state = KS_DONE;
+            flog(f, "KEYSEARCH the clock of the flap is right: done");
+            return;
+        }
+        // an error of byte 11 moves the minute by a multiple of 4 (its bit 0 is the minute's bit 2)
+        if (d % 4 == 3) d++;            // and the 5 s of the command's wait
+        if (d % 4) return;
+        uint8_t was[4], now[4];
+        rec_pack_time(at, was);
+        rec_pack_time(at + (int64_t)d * 60, now);
+        uint8_t e11 = was[1] ^ now[1], e12 = (uint8_t)((was[2] ^ now[2]) & 1);
+        rec_key_t *key = &f->st.records.key;
+        key->k[11] ^= e11;
+        key->k[12] ^= e12;
+        key->k[13] ^= e11 ^ e12;    // the checksum unchanged
+        f->ks.k[11] = key->k[11];
+        f->ks.k[12] = key->k[12];
+        f->ks.k[13] = key->k[13];
+        ks_remember(f, key);
+        flog(f, "KEYSEARCH the clock of the flap shows %02d:%02d: key bytes 11, 12 corrected, set again", b[4], b[5]);
+        f->ks.clock_utc = 0;
+        return;
+    }
+    default:
+        return;
     }
 }
 
-// A report which is not a passage, a status or the record 0x09.
+// ---- the answers ----
+
+// A report which is not a passage or a status.
 static void ks_answer(flap_t *f, const uint8_t *b, size_t n)
 {
     char hex[2 * 80 + 1];
     ks_hex(b, n < 80 ? n : 80, hex, sizeof hex);
     flog(f, "KEYSEARCH report %s", hex);
-    if (f->ks.state < KS_REQUEST || f->ks.state == KS_DONE || !ks_has(f, 7)) return;
+    if (f->ks.state < KS_SEARCH || f->ks.state > KS_LIST || !ks_has(f, 6) || !ks_has(f, 7)) return;
     const uint8_t *k = f->ks.k;
     uint8_t len = b[6] ^ k[6], type = b[7] ^ k[7];
-    uint16_t number = (uint16_t)((b[9] ^ k[9]) | (b[10] ^ k[10]) << 8);
-    if (f->ks.state == KS_REQUEST && type == 0x00) {
-        int v = -1;
-        for (int i = 0; i < 4; i++) {
-            if (f->ks.req_number[i] == number) v = i;
-        }
-        if (v < 0) {
-            flog(f, "KEYSEARCH acknowledgement of %04x: not one of our requests", number);
-            return;
-        }
-        f->ks.tkey[0] = f->ks.tkey[v];
-        f->ks.tkeys = 1;
-        for (unsigned i = 0; i < 4; i++) ks_set(f, 11 + i, (uint8_t)(f->ks.tkey[0] >> (8 * i)));
-        flog(f, "KEYSEARCH memory request %04x answered: key bytes 11..14 settled", number);
-        size_t o = (size_t)LONG_HEADER + len + 1u;
-        if (o + 5 <= n && ks_has(f, (unsigned)o + 1) && (b[o + 1] ^ k[o + 1]) == 0x11) {
-            f->ks.second = (uint8_t)o;
-            f->ks.second_raw[0] = b[o + 3];
-            f->ks.second_raw[1] = b[o + 4];
-            f->ks.state = KS_ACK_GUESS;
-            f->ks.guess_from = (uint16_t)((f->ks.last_number + 1) & 0xff);
-            f->ks.guesses = 0;
+    if (type == 0x00 && len == 0x0b) {
+        if (f->ks.state == KS_SEARCH) {
+            // the acknowledgement of a request 02xx sent with key byte 9 taken as 0: its number
+            // came back as xx at 9 and 02 ^ k9 at 10. With byte 10 of the key (assumed from a
+            // number below 256) it is one of the latest requests; else the latest is taken
+            uint8_t k10 = f->ks.k10_sent;
+            uint8_t k9 = b[10] ^ 0x02 ^ k10;
+            uint8_t x = b[9] ^ k9;
+            if (!((uint16_t)x < f->ks.tries && f->ks.tries - x <= 3)) {
+                x = (uint8_t)(f->ks.tries - 1);
+                k9 = b[9] ^ x;
+                k10 = b[10] ^ 0x02 ^ k9;
+            }
+            ks_set(f, 9, k9);
+            ks_set(f, 10, k10);
+            f->ks.maybe &= ~(1u << 9 | 1u << 10);
+            // its checksum, XORed with x, was right: x is the XOR of the errors of the key bytes
+            // 9 (taken as 0), 10 and 11..13; the last ones stay in every command
+            f->ks.tfold = x ^ k9 ^ (f->ks.k10_sent ^ k10);
+            f->ks.state = KS_REQUEST;
+            f->ks.tries = 0;
             f->ks.wait = 0;
-            flog(f, "KEYSEARCH its memory record comes second: acknowledging it, numbers from %04x",
-                 (unsigned)((f->ks.last_number + 1) & 0xff));
+            flog(f, "KEYSEARCH memory request %04x answered: key bytes 9, 10 found, fold %02x", 0x0200 + x,
+                 f->ks.tfold);
+        } else if (f->ks.state == KS_REQUEST) {
+            flog(f, "KEYSEARCH the memory request was answered");
+        }
+        // a memory record second, after the acknowledgement: its number at 21, 22
+        size_t o = LONG_HEADER + len + 1u;
+        if (n >= o + 6 && ks_has(f, (unsigned)o + 3) && ks_has(f, (unsigned)o + 4)) {
+            f->ks.ack_number = (uint16_t)((b[o + 3] ^ k[o + 3]) | (b[o + 4] ^ k[o + 4]) << 8);
+            f->ks.ack_due = true;
+            f->ks.state = KS_LIST;
+            f->ks.idle = 0;
+            f->ks.wait = 0;
+            flog(f, "KEYSEARCH memory record %04x comes second: acknowledging it", f->ks.ack_number);
         }
         return;
     }
-    if (type != 0x11 || len != 0x12) return;
-    if (f->ks.state == KS_ACK_GUESS) {
-        // the next memory record: the flap took an acknowledgement (it does not check the number:
-        // on 2026-12-16 it took 0001 for 00d5). The first record's number is below 256, so the
-        // key of its high byte follows; the low byte's comes from the checksum (ks_checksum)
-        unsigned o = f->ks.second;
-        if (o + 4 == 22) ks_set(f, 22, f->ks.second_raw[1]);
-        flog(f, "KEYSEARCH next memory record heard: key byte %u found", o + 4);
-        f->ks.state = KS_LIST;
-    }
-    if (n == 26) ks_checksum(f, b, n);
-    f->ks.idle = 0;
+    if (type != 0x11 || len != 0x12 || n != 26 || f->ks.state < KS_REQUEST) return;
     // a memory record first in its report: target 15..21, value 22, place 23, end 24
+    uint16_t number = (uint16_t)((b[9] ^ k[9]) | (b[10] ^ k[10]) << 8);
+    bool empty = true;
+    for (unsigned i = 15; i < 19; i++) empty = empty && b[i] == k[i];
+    if (empty) {
+        // an empty place, or the flap itself: 00 x6 07
+        if (!ks_has(f, 19)) ks_set(f, 19, b[19]);
+        if (!ks_has(f, 20)) ks_set(f, 20, b[20]);
+    }
+    if (!ks_has(f, 24)) ks_set(f, 24, b[24]);       // the end of a place, 0
+    // the places come in turn, the flap's own (0) second in the answer: this one is 1, 2, ...
+    f->ks.places++;
+    if (!ks_has(f, 23)) ks_guess(f, 23, b[23] ^ (uint8_t)f->ks.places);
     char target[15];
-    uint8_t plain[25];
-    for (unsigned i = 15; i < 25; i++) plain[i] = ks_has(f, i) ? b[i] ^ k[i] : 0;
+    uint8_t plain[26];
+    for (unsigned i = 15; i < 26; i++) plain[i] = ks_has(f, i) ? b[i] ^ k[i] : 0;
     ks_hex(plain + 15, 7, target, sizeof target);
-    flog(f, "KEYSEARCH memory record %04x: target %s value %02x place %02x end %02x%s", number, target, plain[22],
-         plain[23], plain[24], (f->ks.known & 0xfu << 21) == 0xfu << 21 ? "" : " (21..24 not all known)");
+    // the checksum: XOR of 4..24 but 5, and 0xbe; what is left is the errors of the time key
+    uint8_t x = 0xbe;
+    for (unsigned i = 4; i < 25; i++) {
+        if (i != 5) x ^= b[i] ^ k[i];
+    }
+    flog(f, "KEYSEARCH memory record %04x: target %s value %02x place %02x end %02x, checksum off by %02x", number,
+         target, plain[22], plain[23], plain[24], (uint8_t)(x ^ plain[25]));
     f->ks.ack_number = number;
     f->ks.ack_due = true;
+    f->ks.state = KS_LIST;
+    f->ks.idle = 0;
     f->ks.wait = 0;
 }
 
 void flap_checkin(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms)
 {
-    if (n >= 1 && b[0] == 0x08) ks_checkin(f, t, now_ms);
+    if (n >= 1 && b[0] == 0x08) ks_checkin(f, b, n, t, now_ms);
     if (n < 6 || b[0] != 0x08) return;
     if (f->checkin.mv_ms && now_ms - f->checkin.mv_ms < 3 * 3600 * 1000LL) return;
     uint8_t adc = b[3], hr = b[4], mn = b[5];

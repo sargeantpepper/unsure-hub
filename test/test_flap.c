@@ -2486,7 +2486,8 @@ static void test_states_of_earlier_firmwares_load(void)
     CHECK(flap_state_size_ok(508));     // before the chip key
     CHECK(flap_state_size_ok(528));     // before the records
     CHECK(flap_state_size_ok(632));     // before the hub curfew
-    CHECK(flap_state_size_ok(636) && sizeof(flap_state_t) == 636);
+    CHECK(flap_state_size_ok(636));     // before the keys learnt by session
+    CHECK(flap_state_size_ok(892) && sizeof(flap_state_t) == 892);
     CHECK(!flap_state_size_ok(0) && !flap_state_size_ok(530) && !flap_state_size_ok(640));
 }
 

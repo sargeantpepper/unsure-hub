@@ -174,6 +174,8 @@ typedef struct {
     uint8_t access;                     // value of its setting (record.h), 0 = free entry
 } flap_access_t;
 
+#define FLAP_LEARNT_KEYS 8
+
 // Everything that survives a reboot.
 typedef struct {
     uint32_t version;
@@ -210,6 +212,9 @@ typedef struct {
                                 // within the former padding: no change of the stored size
     uint16_t battery_mv;        // battery of a flap using records, 0 = battery.adc holds it;
                                 // within the former padding: no change of the stored size
+    // command keys the keysearch learnt, by session: a flap goes back to a session it used
+    // before (after a battery change), whose key is the same; checked before it is used again
+    rec_key_t learnt[FLAP_LEARNT_KEYS]; // states saved before it existed end here
 } flap_state_t;
 
 typedef struct {
@@ -324,22 +329,25 @@ typedef struct {
         int64_t flap_utc;       // 0 until one was read
         int64_t heard_utc;      // the time of the hub when it heard that report
     } record_clock;
-    struct {                    // command key worked out from the reports (keysearch, logged only)
+    struct {                    // command key worked out from the reports (keysearch)
         uint8_t hdr[2];
         uint8_t k[32];
         uint32_t known;         // bit i = k[i] known
+        uint32_t maybe;         // bit i = k[i] taken from an assumption a later step checks
         uint8_t raw5;
         uint32_t tkey[13];      // candidates for key bytes 11..14 (the time of the records)
         uint8_t tkeys;
-        // step 3 (keysearch): memory request, then acknowledgements of the memory records
-        uint8_t state, wait, second;
-        uint16_t tries, guesses, guess, last_number, ack_number;
-        uint16_t req_number[4];     // per candidate of key bytes 11..14
-        uint8_t second_raw[2];      // number bytes of the memory record second in the answer
-        uint16_t guess_from;        // first number tried for it
+        uint8_t state, wait, idle, tries_h, clock_tries;
+        uint16_t tries, ack_number, places;
+        uint8_t tfold;          // XOR of the errors of key bytes 11..13 in a command (its checksum)
+        uint8_t k10_sent;       // key byte 10 the search requests were sent with
         bool ack_due;
-        uint8_t idle;               // check-ins without a memory record, once the read started
-        int64_t first_ms;
+        bool verify;            // the key is one learnt before: a report must check against it
+        // the clock of the flap, from the check-ins: its minute, and when it last changed
+        int16_t ci_min;         // -1 = no check-in yet
+        int64_t ci_utc, edge_utc;
+        int16_t edge_min;       // the minute that began at edge_utc, -1 = none seen
+        int64_t first_ms, clock_utc;
         char shown[112];        // the line last logged
     } ks;
     struct {                    // battery read from the check-ins (flap_checkin)

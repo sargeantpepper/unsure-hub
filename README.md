@@ -139,7 +139,18 @@ Place the ESP32 where it hears both. It shares its radio with Wi-Fi, so a frame 
 
 #### Commands of a flap using records
 
-Some flaps take their settings as [records](docs/PROTOCOL.md#records) which the keystream learnt from their reports does not cover. The hub learns the key of such a flap from changes made through another hub:
+Some flaps take their settings as [records](docs/PROTOCOL.md#records) which the keystream learnt from their reports does not cover.
+
+**Without another hub.** The hub works the key out by itself from the flap's own reports, in every new session (after a battery change, say), and logs its progress as `KEYSEARCH …` lines:
+
+1. It listens: a status report and one passage (a pet, or the flap opening without a chip) give most of the key, and the check-ins give the flap's clock, whether it is the real time or restarted from 00:00.
+2. Then it sends memory requests, one every three check-ins (about an hour at most), trying the 256 values of their checksum: the flap answers the right one, which gives the rest of the key but the memory record bytes.
+3. It reads the flap's memory, acknowledging each record, which gives the last bytes. The log reads `Command key learnt for session …`.
+4. It sets the flap's clock, and checks it in the next check-ins (the time of day comes out right; the date the flap keeps may not).
+
+Requests, acknowledgements and the clock change no setting of the flap. A session number always has the same key, and a flap goes back to sessions it used before: the hub keeps the keys it learnt (eight sessions), checks the one of a session against its first report when the flap goes back to it, and uses it at once (it then only sets the clock), or learns the session again if it does not fit.
+
+**From another hub.** The hub also learns the key from changes made through another hub:
 
 1. **Start listening**, then plug in the other hub and wait until the flap is connected to it.
 2. In its app, change the lock mode, once or twice, ending with the one you want. The log reads `Command key learnt for session …`; wait for it after the **last** change, as another session may start at any time.
