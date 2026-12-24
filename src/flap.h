@@ -344,6 +344,7 @@ typedef struct {
         uint8_t tfold;          // XOR of the errors of key bytes 11..13 in a command (its checksum)
         uint8_t k10_sent;       // key byte 10 the search requests were sent with
         bool ack_due;
+        uint8_t strikes;        // reports in a row the key did not decode
         bool taken;             // the flap acknowledged the last request: its answer comes
         uint8_t retaken;        // search requests taken but not answered
         bool verify;            // the key is one learnt before: a report must check against it
@@ -372,6 +373,8 @@ void flap_sync_key(flap_t *f);
 void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms);
 // The flap acknowledged a background command (over the radio: its answer follows).
 void flap_background_acked(flap_t *f);
+// What the search for the command key is doing, for the status page.
+void flap_key_search(const flap_t *f, char *out, size_t size);
 // A check-in of the flap (0x08 ...): its battery ADC (byte 3) and clock (bytes 4, 5) are not
 // encrypted. They give the battery when no report has given it in mV for 3 hours, as a flap
 // using records only reports it with a key; published when it moves or every 15 minutes.

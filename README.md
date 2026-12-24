@@ -148,7 +148,7 @@ Some flaps take their settings as [records](docs/PROTOCOL.md#records) which the 
 3. It reads the flap's memory, acknowledging each record, which gives the last bytes. The log reads `Command key learnt for session …`.
 4. It sets the flap's clock, and checks it in the next check-ins (the time of day comes out right; the date the flap keeps may not).
 
-Requests, acknowledgements and the clock change no setting of the flap. A session number always has the same key, and a flap goes back to sessions it used before: the hub keeps the keys it learnt (eight sessions), checks the one of a session against its first report when the flap goes back to it, and uses it at once (it then only sets the clock), or learns the session again if it does not fit.
+Requests, acknowledgements and the clock change no setting of the flap. A session number always has the same key, and a flap goes back to sessions it used before: the hub keeps the keys it learnt (eight sessions), checks the one of a session against its first report when the flap goes back to it, and uses it at once (it then only sets the clock), or learns the session again if three reports in a row do not fit. **Key search** on the status page shows how far it is.
 
 **From another hub.** The hub also learns the key from changes made through another hub:
 

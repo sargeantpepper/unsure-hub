@@ -74,12 +74,14 @@ static void status(int64_t utc)
     send(p, 57, utc);
 }
 static const uint8_t BARRY[7] = { 0x39, 0x59, 0x75, 0x54, 0x42, 0xee, 0x01 };
+static uint8_t long_gap;
 static void passage(int64_t utc, bool blank, int in)
 {
     uint8_t p[38] = { 0 };
     p[6] = 0x1e; p[7] = 0x13; p[9] = (uint8_t)fnum; p[10] = (uint8_t)(fnum >> 8); fnum++;
     put_time(p + 11, utc - 2);
-    p[19] = (uint8_t)rand(); p[20] = (uint8_t)rand(); p[21] = (uint8_t)rand();
+    // 19..22: milliseconds since the flap was last used: 22 is not 0 after 4 h 40
+    p[19] = (uint8_t)rand(); p[20] = (uint8_t)rand(); p[21] = (uint8_t)rand(); p[22] = long_gap;
     if (blank) { p[23] = 2; p[24] = 2; } else { p[23] = p[24] = (uint8_t)in; memcpy(p + 25, BARRY, 7); }
     send(p, 38, utc);
 }
@@ -108,6 +110,27 @@ static int one(unsigned seed, int mode)
     return r;
 }
 
+// A key an earlier version marked as dropped is taken back once a report checks against it.
+static int recovered(void)
+{
+    if (!one(7, 0)) return 0;
+    flap_ops_t ops = { .publish = pub, .log = lg, .send_record = sendrec, .send_probe = sendprobe };
+    flap_cfg_t cfg = { 0 };
+    flap_state_t st = f.st;
+    for (int i = 0; i < FLAP_LEARNT_KEYS; i++) st.learnt[i].valid = 0;
+    st.records.key.valid = 0;
+    memset(&st.chip_key, 0, sizeof st.chip_key);
+    memset(&st.calib, 0, sizeof st.calib);
+    flap_init(&f, &cfg, &ops, &st);
+    if (flap_command_key_ready(&f)) return 0;
+    ups = 0;
+    long_gap = 1;
+    passage(1798100000, false, 1);
+    long_gap = 0;
+    upload(1798100000);
+    return flap_command_key_ready(&f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -123,6 +146,10 @@ int main(int argc, char **argv)
                 failed++;
             }
         }
+    }
+    if (!recovered()) {
+        printf("FAIL a dropped key is not taken back\n");
+        failed++;
     }
     if (!failed) printf("All keysearch tests passed\n");
     return failed != 0;
@@ -210,7 +237,7 @@ static int run(unsigned seed, int real_clock, int64_t utc)
             send(p, 19 + 0, utc);
             time_acked = 0;
         } else if (i % 120 == 1 && (seed % 3 || i > 1000)) status(utc);  // some only after the search
-        else if (i == 30) passage(utc, false, 1);
+        else if (i == 30) { long_gap = seed % 2; passage(utc, false, 1); long_gap = 0; }
         else if (i == 31) passage(utc + 1, true, 0);
         else if (i == 300) passage(utc, false, 0);
         if (!busy) upload(utc);
@@ -226,6 +253,14 @@ static int run(unsigned seed, int real_clock, int64_t utc)
     if (verbose) printf("seed %u (%d check-ins): state %u, flap clock %02u:%02u:%02u real %02d:%02d:%02d, lock sent: %s\n", seed, steps, f.ks.state,
            (v >> 12) & 31, (v >> 6) & 63, v & 63, (int)(real / 3600), (int)(real / 60 % 60), (int)(real % 60),
            done_at >= 0 && done_at != 99999 ? "yes" : "no");
+    // a passage long after the one before, then an odd report: the key must stay
+    if (!flap_command_key_ready(&f)) return 0;
+    ups = 0;
+    long_gap = 2;
+    passage(utc, false, 0);
+    long_gap = 0;
+    upload(utc);
+    if (!flap_command_key_ready(&f) || f.ks.strikes) return 0;
     int64_t off = ((int64_t)(((v >> 12) & 31) * 3600 + ((v >> 6) & 63) * 60 + (v & 63)) - real + 86400) % 86400;
     return done_at >= 0 && done_at != 99999 && (off <= 20 || off >= 86400 - 20);
 }

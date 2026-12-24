@@ -385,6 +385,9 @@ static cJSON *status_json(const bridge_status_t *s)
     } else {
         cJSON_AddNullToObject(o, "command_key");
     }
+    char search[80];
+    flap_key_search(f, search, sizeof search);
+    cJSON_AddStringToObject(o, "key_search", search);
     add_opt_string(o, "chip_reading", f->list.status);
     add_opt_string(o, "time_set", f->time_set.status);
     if (f->record_clock.flap_utc) {

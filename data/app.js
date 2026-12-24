@@ -386,6 +386,7 @@ function showStatus(s) {
     setText('session', sessionText(s.session, s.command_key));
     setText('flap-clock', flapClockText(s.flap_clock, s.command_key));
     setText('command-key', commandKeyText(s.command_key));
+    setText('key-search', s.key_search || '-');
     setText('command-status', s.command_status);
     setText('battery', s.battery ? `${s.battery.volts.toFixed(2)} V (${s.battery.pct} %)` : 'waiting');
     setText('last-event', s.last_event);
