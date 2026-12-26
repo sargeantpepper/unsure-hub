@@ -2369,16 +2369,36 @@ static bool learn_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos)
 
 // The command key does not reach a second record. One which is the same after two different
 // pets went through has no chip: it is a detection following the passage, so its chip bytes
-// are the key of its position. Returns true if that key has just changed.
+// are the key of its position. With one pet its first records are all of the same chip: the
+// second one, code included, being the same after it went out and after it came in tells as
+// much. Its direction is the key of the directions of the position, as in learn_second_blank.
+// Returns true if that key has just changed.
 static bool learn_second_key(flap_t *f, const flap_passage_t *p, const uint8_t *first_chip, int first_way)
 {
     if (first_way != REC_WENT_OUT && first_way != REC_CAME_IN) return false;
-    bool blank = !memcmp(f->pair.hdr, p->hdr, 2) && !memcmp(f->pair.second, p->chip, FLAP_CHIP_LEN) &&
-                 memcmp(f->pair.first, first_chip, FLAP_CHIP_LEN);
+    bool same = !memcmp(f->pair.hdr, p->hdr, 2) && !memcmp(f->pair.second, p->chip, FLAP_CHIP_LEN);
+    bool pets = same && memcmp(f->pair.first, first_chip, FLAP_CHIP_LEN);
+    // (with several pets, it could be another one following each time)
+    bool one_pet = f->cfg.numbered && !(f->cfg.numbered & (f->cfg.numbered - 1));
+    bool ways = one_pet && same && f->pair.way >= 0 && f->pair.way != first_way && !memcmp(f->pair.code, p->code, 2);
     memcpy(f->pair.hdr, p->hdr, 2);
     memcpy(f->pair.first, first_chip, FLAP_CHIP_LEN);
     memcpy(f->pair.second, p->chip, FLAP_CHIP_LEN);
-    return blank && set_chip_key(f, p->hdr, p->pos, p->chip);
+    memcpy(f->pair.code, p->code, 2);
+    f->pair.way = first_way;
+    if (!pets && !ways) return false;
+    bool learnt = set_chip_key_as(f, p->hdr, p->pos, p->chip, ways);
+    if (!ways) return learnt;
+    flap_calib_t *cal = calib_for(f, p);
+    if (!(cal->out_known & BIT_(p->pos))) {
+        cal->out[p->pos][0] = p->code[0] ^ (uint8_t)(BLANK_WAY >> 8);
+        cal->out[p->pos][1] = p->code[1] ^ (uint8_t)BLANK_WAY;
+        cal->out_known |= (uint8_t)BIT_(p->pos);
+        f->dirty = true;
+        flog(f, "Directions of record %u read from the record without a chip", p->pos + 1u);
+        learnt = true;
+    }
+    return learnt;
 }
 
 // Without the command key, the same: a second record which is the same after a first

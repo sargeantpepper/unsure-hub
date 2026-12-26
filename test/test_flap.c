@@ -785,6 +785,7 @@ static void put_chip(uint8_t *to, int chip)
     else memcpy(to, cfg.numbers[chip - LUNA], FLAP_CHIP_LEN);
 }
 
+static bool typed;             // with the lengths and types, which the command key checks
 static void send_long(flap_t *f, const record_t *records, int count, flap_time_t t, int64_t ms)
 {
     uint8_t b[127];
@@ -792,6 +793,7 @@ static void send_long(flap_t *f, const record_t *records, int count, flap_time_t
     frame(b, n, 0, 0);
     for (int i = 0; i < count; i++) {
         uint8_t *r = b + 6 + 31 * i;
+        if (typed) { b[4] = (uint8_t)(n - 2); r[0] = 0x1e; r[1] = 0x13; }
         r[3] = (uint8_t)records[i].event;
         r[17] = (uint8_t)records[i].out0;
         r[18] = (uint8_t)records[i].out1;
@@ -1158,6 +1160,37 @@ static void test_single_pet_second_record(void)
     send_long(&f, in_out, 2, at(14, 5, 0), 300000);
     CHECK(spy.events == 2 && f.st.location[slot - 1] == FLAP_LOC_OUTSIDE);
     CHECK(flap_passage_slot(&f, newest(&f)) == slot && flap_passage_dir(&f, newest(&f)) == FLAP_DIR_OUT);
+}
+
+// The same with the command key, which reads the directions of the first records only.
+static void test_single_pet_second_record_with_command_key(void)
+{
+    flap_t f = make(false, false);
+    other_session = false;
+    rec_key_t *k = &f.st.records.key;
+    k->valid = 1;
+    memcpy(k->hdr, HDR, 2);
+    for (int i = 4; i < REC_KEY_LEN; i++) k->k[i] = key(i);
+    typed = true;
+    const record_t blank = { 1, BLANK, 0x02, 0x02 }, in = { 2, MAKER, 0x01, 0x01 };
+    send_long(&f, &blank, 1, at(14, 0, 0), 0);
+    send_long(&f, &in, 1, at(14, 1, 0), 60000);
+    uint8_t chips[4][FLAP_CHIP_LEN];
+    CHECK(flap_new_chips(&f, chips, 4) == 1);
+    int slot = flap_add_pet(&f, chips[0], "Barry");
+    const record_t out_blank[2] = { { 3, MAKER, 0x00, 0x00 }, { 4, BLANK, 0x02, 0x02 } };
+    const record_t in_blank[2] = { { 5, MAKER, 0x01, 0x01 }, { 6, BLANK, 0x02, 0x02 } };
+    send_long(&f, out_blank, 2, at(14, 2, 0), 120000);
+    CHECK(!(f.st.chip_key.known & 2));
+    send_long(&f, in_blank, 2, at(14, 3, 0), 180000);
+    CHECK((f.st.chip_key.known & 2) && (f.st.calib.out_known & 2));
+    CHECK(flap_passage_slot(&f, newest(&f)) == FLAP_NOT_A_PET);
+    // the pet in the second record only, after one without a chip (captured 2026-12-23)
+    const record_t blank_out[2] = { { 7, BLANK, 0x02, 0x02 }, { 8, MAKER, 0x00, 0x00 } };
+    spy.events = 0;
+    send_long(&f, blank_out, 2, at(14, 4, 0), 240000);
+    CHECK(spy.events == 1 && f.st.location[slot - 1] == FLAP_LOC_OUTSIDE);
+    typed = false;
 }
 
 // The battery of a flap using records, from its check-ins (captured: 08b100b60b19..., 6.20 V)
@@ -2705,6 +2738,7 @@ int main(void)
     test_single_cat_capture();
     test_battery_from_checkin();
     test_single_pet_second_record();
+    test_single_pet_second_record_with_command_key();
     test_chip_key_moves_the_pets_seen_just_before();
     test_chip_key_follows_the_session_and_survives_reboots();
     test_countries_and_chip_lists();

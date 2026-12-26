@@ -262,7 +262,7 @@ typedef struct {
     uint8_t seen_hdr[2];    // session of the values below
     flap_seen_t seen[FLAP_LONG_RECORDS][FLAP_SEEN_CHIPS];
     // the chips as received in the latest report of a pet going through with a second record
-    struct { uint8_t hdr[2], first[FLAP_CHIP_LEN], second[FLAP_CHIP_LEN]; int32_t way; } pair;
+    struct { uint8_t hdr[2], first[FLAP_CHIP_LEN], second[FLAP_CHIP_LEN], code[2]; int32_t way; } pair;
     bool cfg_dirty;         // names, chip numbers or curfew times of cfg changed: to be saved
     rec_learn_t learn;      // the change heard through another hub, to learn its key
     struct {                    // a key reaching further than a setting's, from a capture
